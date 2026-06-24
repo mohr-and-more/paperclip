@@ -38,6 +38,7 @@ import {
   documentRevisions,
   issueDocuments,
   heartbeatRunEvents,
+  heartbeatRunWatchdogDecisions,
   heartbeatRuns,
   issueApprovals,
   issueComments,
@@ -57,6 +58,7 @@ import { conflict, HttpError, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
 import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
+import { detectSecretInChunk, isAutoTerminateSeverity } from "./run-output-secret-tripwire.js";
 import { getServerAdapter, listAdapterModelProfiles, runningProcesses } from "../adapters/index.js";
 import type {
   AdapterExecutionResult,
@@ -9250,6 +9252,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     let handle: RunLogHandle | null = null;
     let stdoutExcerpt = "";
     let stderrExcerpt = "";
+    // Secret tripwire (Yang spec, MMB-142 Control 1): once a run emits a leaked
+    // credential we auto-terminate it. Guarded so repeated output chunks after
+    // the first hit do not re-enter cancellation or re-log decisions.
+    let secretTripwireFired = false;
     let outputSeq = Number(run.lastOutputSeq ?? 0);
     let lastOutputFlushAt: Date | null = run.lastOutputAt ?? null;
     const outputProgressState: {
@@ -9367,6 +9373,46 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
       const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
       const onLog = async (stream: "stdout" | "stderr", chunk: string) => {
+        // Secret tripwire: inspect the RAW chunk (before redaction) per stream
+        // chunk so a leaked credential is caught even when the heuristic
+        // redactor would miss it. On a deny-list match, auto-terminate the run
+        // and persist a watchdog decision (secret itself redacted).
+        if (!secretTripwireFired && typeof chunk === "string" && chunk.length > 0) {
+          const tripwireMatch = detectSecretInChunk(chunk);
+          if (tripwireMatch) {
+            secretTripwireFired = true;
+            const tripwireReason = `Secret tripwire ${tripwireMatch.ruleId} (${tripwireMatch.category}, ${tripwireMatch.severity}): ${tripwireMatch.excerpt}`;
+            try {
+              await db.insert(heartbeatRunWatchdogDecisions).values({
+                companyId: run.companyId,
+                runId: run.id,
+                decision: "secret_tripwire_terminated",
+                reason: tripwireReason,
+              });
+            } catch (decisionError) {
+              logger.error({ runId: run.id, ruleId: tripwireMatch.ruleId, err: decisionError }, "secret tripwire decision write failed");
+            }
+            try {
+              await appendRunEvent(currentRun, seq++, {
+                eventType: "lifecycle",
+                stream: "system",
+                level: "error",
+                message: `run auto-terminated: secret tripwire ${tripwireMatch.ruleId}`,
+              });
+            } catch (eventError) {
+              logger.error({ runId: run.id, err: eventError }, "secret tripwire run-event write failed");
+            }
+            // Terminate the live process and mark the run cancelled. Best-effort:
+            // a failure here must not crash the streaming callback.
+            try {
+              if (isAutoTerminateSeverity(tripwireMatch.severity)) {
+                await cancelRunInternal(run.id, `Secret tripwire ${tripwireMatch.ruleId}: ${tripwireMatch.category}`);
+              }
+            } catch (cancelError) {
+              logger.error({ runId: run.id, err: cancelError }, "secret tripwire auto-terminate failed");
+            }
+          }
+        }
         const sanitizedChunk = compactRunLogChunk(
           redactCurrentUserText(chunk, currentUserRedactionOptions),
         );
