@@ -50,6 +50,8 @@ Invoke it whenever you need to remember, retrieve, or organize anything.
 - Never exfiltrate secrets or private data.
 - Do not perform any destructive commands unless explicitly requested by the board.
 
+**SECRET SCANNING PROHIBITION:** Agents MUST NOT grep, search, scan, or read files in `/home/admin01` (outside their assigned workspace), `.env` files, `.claude/`, `.openclaw/`, Paperclip instance dirs (`~/.paperclip/`), or any credential/key store unless explicitly authorized in the issue description. Secret scanning of Cloudflare/OpenAI/Anthropic/NVIDIA/third-party API tokens is prohibited unless the task explicitly requires credential management. This rule is defense-in-depth only; the run-output secret tripwire and useful-action stall detector enforce it regardless of prompt compliance.
+
 ## References
 
 These files are essential. Read them.

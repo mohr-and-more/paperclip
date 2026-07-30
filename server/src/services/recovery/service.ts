@@ -74,6 +74,7 @@ import {
   withRecoveryModelProfileHint,
 } from "./model-profile-hint.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { classifyUsefulActionStall, USEFUL_ACTION_STALL_THRESHOLD_MS } from "./useful-action-stall.js";
 
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = ["interrupted", "failed", "cancelled", "timed_out"] as const;
@@ -2226,6 +2227,99 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       if ("evaluationIssueId" in outcome && outcome.evaluationIssueId) {
         result.evaluationIssueIds.push(outcome.evaluationIssueId);
       }
+    }
+
+    return result;
+  }
+
+  /**
+   * Scan for runs that are running with active output but no useful action for
+   * >20 minutes (Yang spec, MMB-142 Control 2). Flag + notify (NOT auto-terminate).
+   */
+  async function scanStalledActiveRuns(opts?: { now?: Date; companyId?: string }) {
+    const now = opts?.now ?? new Date();
+    const stalledThresholdBefore = new Date(now.getTime() - USEFUL_ACTION_STALL_THRESHOLD_MS);
+    const candidates = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          opts?.companyId ? eq(heartbeatRuns.companyId, opts.companyId) : undefined,
+          eq(heartbeatRuns.status, "running"),
+          // Output active: recent lastOutputAt OR positive lastOutputSeq (chatty but not useful).
+          sql`(${heartbeatRuns.lastOutputAt} IS NOT NULL AND ${heartbeatRuns.lastOutputAt} > ${new Date(now.getTime() - 5 * 60 * 1000).toISOString()}::timestamptz OR ${heartbeatRuns.lastOutputSeq} > 0)`,
+          // Useful action stale: lastUsefulActionAt is null or older than 20 min.
+          sql`coalesce(${heartbeatRuns.lastUsefulActionAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${stalledThresholdBefore.toISOString()}::timestamptz`,
+        ),
+      )
+      .orderBy(asc(heartbeatRuns.createdAt))
+      .limit(100);
+
+    const result = {
+      scanned: candidates.length,
+      flagged: 0,
+      skipped: 0,
+    };
+
+    for (const run of candidates) {
+      // Dedup: skip if a stall_flagged decision already exists for this run in the last hour.
+      const recentStallFlag = await db
+        .select()
+        .from(heartbeatRunWatchdogDecisions)
+        .where(
+          and(
+            eq(heartbeatRunWatchdogDecisions.companyId, run.companyId),
+            eq(heartbeatRunWatchdogDecisions.runId, run.id),
+            eq(heartbeatRunWatchdogDecisions.decision, "stall_flagged"),
+            gt(heartbeatRunWatchdogDecisions.createdAt, new Date(now.getTime() - 60 * 60 * 1000)),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+
+      if (recentStallFlag) {
+        result.skipped += 1;
+        continue;
+      }
+
+      const stallReason = `Run has active output but no useful action for >${USEFUL_ACTION_STALL_THRESHOLD_MS / 60000} min (threshold). Possible drift.`;
+      try {
+        await db.insert(heartbeatRunWatchdogDecisions).values({
+          companyId: run.companyId,
+          runId: run.id,
+          decision: "stall_flagged",
+          reason: stallReason,
+          createdByAgentId: null,
+          createdByUserId: null,
+          createdByRunId: null,
+        });
+      } catch (decisionError) {
+        logger.error({ runId: run.id, err: decisionError }, "stall detector watchdog decision write failed");
+        continue;
+      }
+
+      // Notify via run event (persistent signal).
+      try {
+        const runEvents = await db
+          .select({ maxSeq: sql<number>`max(${heartbeatRunEvents.seq})` })
+          .from(heartbeatRunEvents)
+          .where(eq(heartbeatRunEvents.runId, run.id));
+        const nextSeq = (runEvents[0]?.maxSeq ?? 0) + 1;
+        await db.insert(heartbeatRunEvents).values({
+          runId: run.id,
+          seq: nextSeq,
+          eventType: "lifecycle",
+          stream: "system",
+          level: "warning",
+          message: `useful-action stall detected: ${stallReason}`,
+          companyId: run.companyId,
+          createdAt: now,
+        });
+      } catch (eventError) {
+        logger.error({ runId: run.id, err: eventError }, "stall detector run-event write failed");
+      }
+
+      result.flagged += 1;
     }
 
     return result;
@@ -5405,6 +5499,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     escalateStrandedAssignedIssue,
     recordWatchdogDecision,
     scanSilentActiveRuns,
+    scanStalledActiveRuns,
     reconcileStrandedAssignedIssues,
     sweepStaleIssueLocks,
     buildIssueGraphLivenessAutoRecoveryPreview,
