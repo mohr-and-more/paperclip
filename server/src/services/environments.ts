@@ -448,7 +448,28 @@ export function environmentService(db: Db) {
           .returning()
           .then((rows) => rows[0] ?? null);
       const row = await insert().catch((error: unknown) => {
-        if (hasConstraintName(error, "environments_name_idx")) {
+        // PostgreSQL's partial unique index `environments_local_driver_idx`
+        // (UNIQUE (driver) WHERE driver='local') fires BEFORE the
+        // ON CONFLICT DO NOTHING path when two concurrent heartbeats race
+        // against an uncommitted local-environment row. Without catching
+        // it here, the duplicate-key error propagates to heartbeat.ts,
+        // which sets error_code='setup_failed' and kills the run.
+        //
+        // Mirror the partial-unique-index catch already used in
+        // create() (lines 554-558) and in deleteEnvironment's recovery
+        // path (line 557): any unique-constraint violation on the
+        // local-driver or name indexes means another transaction won
+        // the race — return null and fall through to the existing-row
+        // lookup below.
+        //
+        // Canonical fix for MMB-10931 / MMB-10938: rolled into the
+        // MMB-10807 (stall-detector) branch via MMB-10942 so the fix is
+        // part of the next regular release instead of living only on a
+        // hot-patched dist.
+        if (
+          hasConstraintName(error, "environments_name_idx") ||
+          hasConstraintName(error, "environments_local_driver_idx")
+        ) {
           return null;
         }
         throw error;
