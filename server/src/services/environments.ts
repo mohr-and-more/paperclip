@@ -218,7 +218,27 @@ export function environmentService(db: Db) {
           where: sql`${environments.driver} = 'local'`,
         })
         .returning()
-        .then((rows) => rows[0] ?? null);
+        .then((rows) => rows[0] ?? null)
+        .catch((error) => {
+          // PostgreSQL's partial unique index `environments_local_driver_idx`
+          // (UNIQUE (driver) WHERE driver='local') fires BEFORE the
+          // ON CONFLICT DO NOTHING path when two concurrent heartbeats race
+          // against an uncommitted local-environment row. Without this catch,
+          // the duplicate-key error propagates to heartbeat.ts, which sets
+          // error_code='setup_failed' and kills the run.
+          //
+          // Mirror the catch used in `create()` (lines 386-391): any
+          // unique-constraint violation on the local-driver or name indexes
+          // means another transaction won the race — fall through to the
+          // existing-row lookup below.
+          if (
+            hasConstraintName(error, "environments_name_idx") ||
+            hasConstraintName(error, "environments_local_driver_idx")
+          ) {
+            return null;
+          }
+          throw error;
+        });
       if (row) return toEnvironment(row);
 
       const existing = await db
