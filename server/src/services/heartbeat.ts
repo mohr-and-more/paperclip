@@ -8143,6 +8143,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     return recovery.reconcileIssueGraphLiveness(opts);
   }
 
+  async function reconcileErroredAgents(opts?: { now?: Date; limit?: number }) {
+    return recovery.reconcileErroredAgents(opts);
+  }
+
   async function updateRuntimeState(
     agent: typeof agents.$inferSelect,
     run: typeof heartbeatRuns.$inferSelect,
@@ -12276,6 +12280,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     buildIssueGraphLivenessAutoRecoveryPreview,
 
     reconcileIssueGraphLiveness,
+
+    reconcileErroredAgents,
 
     scanSilentActiveRuns,
     scanStalledActiveRuns,

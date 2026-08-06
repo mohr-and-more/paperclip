@@ -591,6 +591,15 @@ export function agentService(db: Db) {
       if (!updated) {
         throw conflict("Only agents in error status can have their error cleared");
       }
+      // Reset the auto-recovery bookkeeping (MMB-11776) so a subsequent error
+      // — even if it's the same signature — starts from a fresh attempt budget.
+      await db
+        .update(agents)
+        .set({
+          metadata: sql`COALESCE(${agents.metadata}, '{}'::jsonb) - 'errorRecovery'`,
+          updatedAt: new Date(),
+        })
+        .where(eq(agents.id, id));
       return getById(updated.id);
     },
 
