@@ -72,6 +72,7 @@ import {
   reconcileErroredAgents,
   type ReconcileErroredAgentsOptions,
 } from "./agent-error-recovery.js";
+import { codeSetForKind } from "./error-classification.js";
 
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = ["failed", "cancelled", "timed_out"] as const;
@@ -187,21 +188,13 @@ function didAutomaticRecoveryFail(
     );
 }
 
-const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
-  "adapter_failed",
-  "codex_transient_upstream",
-  "claude_transient_upstream",
-  "timeout",
-]);
-
-const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
-  "agent_not_invokable",
-  "agent_not_found",
-  "budget_blocked",
-  "budget_exhausted",
-  "issue_paused",
-  "issue_dependencies_blocked",
-]);
+// Continuation-layer classification sets. Both are derived from the single
+// source of truth in `error-classification.ts` (MMB-11789) — adding a new
+// `code` to an entry there automatically extends the matching here without a
+// second edit. Drift between the agent-layer regex lists and these continuation
+// sets is now impossible by construction.
+const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = codeSetForKind("transient_infra");
+const NON_RETRYABLE_CONTINUATION_ERROR_CODES = codeSetForKind("non_retryable");
 
 // A continuation cancelled with this code is a *deliberate wait* (the latest run
 // reported it was parked for review/approval), not a lost execution path. When the

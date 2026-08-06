@@ -1,14 +1,19 @@
 /**
  * Agent-level error classifier for self-healing recovery.
  *
- * Mirrors the run-level classifier in `recovery/service.ts` (`classifyContinuationFailure`)
- * but operates on the persisted `agents.errorReason` text and an attempt counter kept in
- * `agents.metadata.errorRecovery`. The goal is bounded self-heal of transient failures
- * (EROFS read-only, transient upstream, adapter timeout) without retrying permanent
- * configuration / model errors forever.
+ * Operates on the persisted `agents.errorReason` text and an attempt counter
+ * kept in `agents.metadata.errorRecovery`. The goal is bounded self-heal of
+ * transient failures (EROFS read-only, transient upstream, adapter timeout)
+ * without retrying permanent configuration / model errors forever.
  *
- * Pure helpers only — no DB access — so the logic is unit-testable in isolation and
- * idempotent across tick cycles.
+ * Pure helpers only — no DB access — so the logic is unit-testable in isolation
+ * and idempotent across tick cycles.
+ *
+ * Classification rules are sourced from `error-classification.ts` (single
+ * source of truth, MMB-11789). The continuation-layer classifier in
+ * `recovery/service.ts#classifyContinuationFailure` derives its `Set<string>`
+ * from the same module — adding a new rule is a one-line edit and a drift
+ * test catches any future divergence.
  *
  * Design contract (MMB-11776):
  *   - `kind: "non_retryable"` → do NOT auto-retry. Operator action required.
@@ -20,6 +25,8 @@
  * aligned with run-level recovery. Defaults are documented in
  * `defaultAgentErrorRecoveryPolicy()`.
  */
+
+import { patternListForKind } from "./error-classification.js";
 
 export type AgentErrorKind = "transient_infra" | "non_retryable" | "default";
 
@@ -54,26 +61,12 @@ const DEFAULT_RECOVERY_POLICY: AgentErrorRecoveryPolicy = {
   jitterRatio: 0.25,
 };
 
-const TRANSIENT_INFRA_SIGNATURES: ReadonlyArray<{ rule: string; pattern: RegExp }> = [
-  { rule: "erofs_readonly", pattern: /EROFS: read-only file system/i },
-  { rule: "adapter_failed", pattern: /\badapter[_ ]?failed\b/i },
-  { rule: "codex_transient_upstream", pattern: /codex_transient_upstream/i },
-  { rule: "claude_transient_upstream", pattern: /claude_transient_upstream/i },
-  { rule: "timeout", pattern: /\b(timeout|timed\s*out|ETIMEDOUT|UND_ERR_SOCKET)\b/i },
-  { rule: "connection_reset", pattern: /\b(ECONNRESET|ECONNREFUSED|EPIPE)\b/i },
-  { rule: "tmpfs_readonly_transient", pattern: /read-only file system/i },
-];
-
-const NON_RETRYABLE_SIGNATURES: ReadonlyArray<{ rule: string; pattern: RegExp }> = [
-  { rule: "unknown_model", pattern: /unknown model/i },
-  { rule: "invalid_api_key", pattern: /invalid[ _]?api[ _]?key/i },
-  { rule: "secret_not_bound", pattern: /secret is not bound/i },
-  { rule: "permission_denied_config", pattern: /\bpermission[_ ]denied\b.*\bconfig/i },
-  { rule: "budget_blocked", pattern: /\bbudget[ _]?(blocked|exhausted)\b/i },
-  { rule: "agent_not_invokable", pattern: /agent[_ ]?not[_ ]?invokable/i },
-  { rule: "agent_not_found", pattern: /agent[_ ]?not[_ ]?found/i },
-  { rule: "configuration_incomplete", pattern: /\bconfiguration[_ ]?incomplete\b/i },
-];
+// Pattern lists are derived from the single source of truth in
+// `error-classification.ts` (MMB-11789). Adding a new pattern there
+// automatically extends both this classifier and the continuation-layer
+// classifier in `recovery/service.ts` — no parallel list to keep in sync.
+const TRANSIENT_INFRA_SIGNATURES = patternListForKind("transient_infra");
+const NON_RETRYABLE_SIGNATURES = patternListForKind("non_retryable");
 
 /**
  * Compute the classifier default policy. Kept as a function so callers can replace
